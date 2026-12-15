@@ -8,7 +8,7 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db) : ControllerBase
+public class RoomsController(Db db, TimeProvider time) : ControllerBase
 {
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
@@ -18,10 +18,35 @@ public class RoomsController(Db db) : ControllerBase
     {
         await using var c = db.Open();
         var rows = await c.QueryAsync<RoomRow>(
-            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
-                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
+            "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,r.is_active,o.time_zone "
+                + "FROM rooms r JOIN offices o ON o.id=r.office_id "
+                + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
             new { officeId }
         );
+        var now = time.GetUtcNow();
+        var weeklyCounts = new Dictionary<int, int>();
+        foreach (var zoneId in rows.Select(r => r.time_zone).Distinct())
+        {
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+            var day = FinanceWeek.LocalDay(now, zone);
+            var (weekStartLocal, weekEndLocal) = FinanceWeek.Bounds(day, zone);
+            var weekStart = new DateTimeOffset(
+                weekStartLocal,
+                zone.GetUtcOffset(weekStartLocal)
+            ).UtcDateTime;
+            var weekEnd = new DateTimeOffset(
+                weekEndLocal,
+                zone.GetUtcOffset(weekEndLocal)
+            ).UtcDateTime;
+            foreach (var roomId in rows.Where(r => r.time_zone == zoneId).Select(r => r.id))
+            {
+                weeklyCounts[roomId] = await c.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM bookings WHERE room_id=@roomId AND status='confirmed' "
+                        + "AND starts_at_utc >= @weekStart AND starts_at_utc < @weekEnd",
+                    new { roomId, weekStart, weekEnd }
+                );
+            }
+        }
         return rows.Select(r => new
             {
                 r,
@@ -39,7 +64,8 @@ public class RoomsController(Db db) : ControllerBase
                 r.r.capacity,
                 r.r.hourly_rate_minor,
                 r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0
+                r.r.is_active != 0,
+                weeklyCounts[r.r.id]
             ));
     }
 
@@ -82,5 +108,6 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active
+    int is_active,
+    string time_zone
 );
